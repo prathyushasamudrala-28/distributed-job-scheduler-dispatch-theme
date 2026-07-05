@@ -1,73 +1,44 @@
-# Architecture
+# System Architecture
 
-## Components
+## The problem this solves
 
-```
-                         ┌─────────────────────┐
-                         │   Dashboard (SPA)    │
-                         │  plain HTML/CSS/JS   │
-                         └──────────┬───────────┘
-                          REST (JWT) │  ▲ WebSocket (Socket.IO)
-                                    ▼  │ job_update / worker_update
-                         ┌─────────────────────┐
-                         │     Flask API        │
-                         │  runs the Socket.IO   │
-                         │  server browsers      │
-                         │  connect to           │
-                         └──────────┬───────────┘
-                                    │ SQLAlchemy
-                                    ▼
-                         ┌─────────────────────┐
-              ┌──────────┤     PostgreSQL       ├──────────┐
-              │          └─────────────────────┘          │
-              │ SELECT...FOR UPDATE SKIP LOCKED             │ same DB,
-              │ (atomic claim)                              │ read-only-ish
-              ▼                                             ▼
-   ┌─────────────────────┐                       ┌─────────────────────┐
-   │   Worker process(es) │                       │  Scheduler process   │
-   │   worker/worker.py   │                       │  worker/scheduler.py │
-   │   - poll queues       │                       │  - materialize        │
-   │   - claim jobs        │                       │    recurring jobs     │
-   │   - execute (thread   │                       │    from cron defs    │
-   │     pool)             │                       │  - single instance   │
-   │   - retry / DLQ        │                       └──────────┬──────────┘
-   │   - heartbeat          │                                  │
-   └──────────┬───────────┘                                  │ emit_event()
-              │ emit_event()                                  │ (RedisManager,
-              │ (RedisManager,                                │  write-only)
-              │  write-only)                                  │
-              ▼                                                ▼
-   ┌─────────────────────────────────────────────────────────────┐
-   │                          Redis                                │
-   │   - "flask-socketio" channel: relays job_update/worker_update  │
-   │     from worker & scheduler processes to the API's Socket.IO   │
-   │     server, which broadcasts them to connected browsers        │
-   │   - "job_queue_events" channel: wakes workers faster than      │
-   │     pure polling when a new job is submitted                   │
-   │   - Flask-Limiter storage backend                              │
-   └─────────────────────────────────────────────────────────────┘
+Background job processing sounds simple until multiple workers exist. Then you hit the real question: how do two workers pull from the same queue without ever grabbing the same job twice? This document explains the architecture built to answer that, plus everything around it.
+
+## Process map
+
+```mermaid
+flowchart TB
+    Browser["Browser Dashboard"]
+    API["Flask API<br/>+ Socket.IO server"]
+    DB[("PostgreSQL<br/>source of truth")]
+    Cache[("Redis<br/>pub/sub + rate limits")]
+    W1["Worker #1"]
+    W2["Worker #2...N"]
+    Sched["Scheduler<br/>(single instance)"]
+
+    Browser <-->|REST + WebSocket| API
+    API <-->|reads/writes| DB
+    W1 <-->|claims jobs| DB
+    W2 <-->|claims jobs| DB
+    Sched -->|materializes cron jobs| DB
+    W1 -->|publish events| Cache
+    Sched -->|publish events| Cache
+    Cache -->|relay| API
 ```
 
-Postgres is the **single source of truth** for all job state. Redis is
-used for pub/sub (both the worker wake-up hint and the Socket.IO relay
-described above) and rate-limit counters -- if Redis is down, job
-processing keeps working correctly via polling, and the dashboard falls
-back to its 20-second reconciliation poll instead of instant push
-updates. This is an intentional simplification: it avoids a split-brain
-where Redis and Postgres disagree about job state, and it means a
-transient cache outage degrades UX, not correctness.
+Five independent things run at once: the API, any number of workers, one scheduler, Postgres, and Redis. None of them share memory — everything passes through the database or the cache layer.
 
-## Why a separate Worker and Scheduler process
+## Why Postgres owns job state, not Redis
 
-- **Workers** scale horizontally. Run N of them; they never step on each
-  other because job claiming is atomic at the database level.
-- **Scheduler** materializes recurring job *definitions* into concrete
-  `Job` rows. It should run as a single instance (or use its own locking)
-  since double-materializing a cron tick would create duplicate jobs.
-  Delayed/scheduled one-off jobs don't need the scheduler at all — the
-  worker's claim query already filters on `run_at <= now()`.
+It would be faster to build the queue itself in Redis. It was deliberately not done that way. The reasoning: if job state lives in Redis and job history lives in Postgres, a crash between the two writes leaves them disagreeing, and now you're debugging a lie. Keeping Postgres as the *only* place job state exists means there's exactly one place to look when something's wrong, and no way for the queue and the audit trail to drift apart.
 
-## Atomic job claiming (the core reliability mechanism)
+Redis still matters — it just isn't authoritative. It carries two jobs:
+1. A "wake up, new work" signal so workers don't sit idle until their next poll tick
+2. Live event relay for the dashboard's WebSocket connection
+
+If Redis disappears entirely, the system doesn't break — workers fall back to pure polling, and the dashboard falls back to periodic refresh. Losing Redis costs you latency, not correctness.
+
+## The claim query, annotated
 
 ```sql
 SELECT * FROM jobs
@@ -79,58 +50,34 @@ FOR UPDATE SKIP LOCKED
 LIMIT 1;
 ```
 
-`FOR UPDATE` locks the candidate row for the duration of the transaction.
-`SKIP LOCKED` tells Postgres: if another worker's transaction already has
-a row locked, don't wait for it — just skip past it and consider the next
-one. This turns "read the best job, then update it" from a race condition
-(two workers could both read the same row before either writes) into a
-safe, lock-based hand-off. No external lock manager or distributed lock is
-needed; Postgres's own MVCC does the job.
+Read this as two instructions stacked together. `FOR UPDATE` says: whichever row this query picks, lock it — nobody else touches it until my transaction ends. `SKIP LOCKED` says: if a row I'd otherwise pick is already locked by someone else, don't wait around, just move to the next candidate. Put together, ten workers can run this exact query at the exact same millisecond and each one walks away with a *different* job, with zero coordination between them and zero risk of a duplicate.
 
-Each worker process further limits itself to `WORKER_CONCURRENCY` jobs at
-once via a thread pool, and the claim query also respects each queue's
-`concurrency_limit` by counting currently CLAIMED/RUNNING jobs before
-selecting a new one.
+## Lifecycle, as a state machine
+┌──────────┐
+    │  QUEUED  │◄────────────┐
+    │SCHEDULED │              │ retry (backoff elapsed)
+    └────┬─────┘              │
+         │ worker claims      │
+         ▼                    │
+    ┌──────────┐         ┌────┴─────┐
+    │ CLAIMED  │────────►│  FAILED  │
+    └────┬─────┘         └────┬─────┘
+         │ execution starts   │ retries exhausted
+         ▼                    ▼
+    ┌──────────┐        ┌──────────────┐
+    │ RUNNING  │───────►│ DEAD_LETTER  │
+    └────┬─────┘  fail  └──────────────┘
+         │ success
+         ▼
+    ┌──────────┐
+    │COMPLETED │
+    └──────────┘
+    Each pass through FAILED consults the queue's `RetryPolicy` to compute how long to wait before the job becomes claimable again — fixed, linear, or exponential, capped at a configurable ceiling.
 
-## Job lifecycle
+## Real-time delivery path
 
-```
-QUEUED / SCHEDULED  --(worker claims)-->  CLAIMED  --(worker starts)-->  RUNNING
-                                                                            │
-                                        ┌───────────────────────────────────┤
-                                        ▼                                   ▼
-                                   COMPLETED                             FAILED
-                                                                            │
-                                                            attempts < max? │ attempts >= max?
-                                                                     │      │
-                                                                     ▼      ▼
-                                                          SCHEDULED(retry)  DEAD_LETTER
-```
-
-Retry delay is computed by the queue's `RetryPolicy` (fixed / linear /
-exponential backoff, capped at `max_delay_seconds`). Once a job exhausts
-`max_retries`, it moves to `DEAD_LETTER` and a `DeadLetterEntry` row is
-created carrying the payload and last error for manual inspection/retry.
-
-## Idempotency
-
-Job submission accepts an optional `idempotency_key`. If a non-terminal
-job with the same key already exists in the queue, the API returns that
-existing job instead of creating a duplicate — this protects against
-double-submission from flaky client retries.
+The dashboard doesn't poll for updates as its primary mechanism anymore — it holds a WebSocket connection. The tricky part: workers and the scheduler are separate OS processes that never open a socket to the browser directly. Instead they publish onto a Redis channel (`flask-socketio`) using `python-socketio`'s write-only Redis manager, and the API process — which *does* run the actual Socket.IO server — picks that up and forwards it to every connected browser. Three unrelated processes end up pushing to the same set of browser tabs without any of them knowing the others exist.
 
 ## Observability
 
-Every attempt produces a `JobExecution` row (status, duration, error,
-result) and structured `JobLog` entries. The dashboard's job detail view
-renders both, so a failure can be diagnosed without touching a terminal.
-
-## Real-time updates
-
-The dashboard connects to the API over both REST and WebSocket
-(Socket.IO). Every job or worker state change is pushed to connected
-browsers within milliseconds via `emit_event()` (see
-`app/utils/realtime.py`), with a 20-second polling cycle as a fallback
-in case an event is missed. See DESIGN_DECISIONS.md section 9 for how
-this works across three separate OS processes (API, worker, scheduler)
-even though only the API process runs an actual Socket.IO server.
+Two tables exist purely so failures are diagnosable after the fact: `job_executions` (one row per attempt — status, duration, error, result) and `job_logs` (structured, timestamped, human-readable trace). Between the two, a failure at 3am is explainable from the dashboard without SSH-ing anywhere.
