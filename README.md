@@ -1,128 +1,47 @@
-# Distributed Job Scheduler
+# Dispatch — A Job Scheduling & Execution Platform
 
-A production-inspired job scheduling platform: submit immediate, delayed,
-scheduled, recurring, or batch jobs to queues, and a pool of workers
-claims and executes them with atomic claiming, configurable retry/backoff,
-and a Dead Letter Queue for permanent failures.
+Dispatch is a self-hosted system for running background work reliably: submit a job, and it gets picked up, executed, retried on failure, and tracked from start to finish — with a live dashboard showing exactly what's happening at any moment.
 
-**Stack:** Flask + PostgreSQL + Redis (backend/workers), plain HTML/CSS/JS
-(dashboard).
+Built as a hands-on exploration of the problems real task queues have to solve: how do you guarantee a job only runs once even with multiple workers pulling from the same queue? How do you recover from a failure without losing the job? How do you know what's stuck versus what's just slow?
 
-## Project layout
+## What it does
 
-```
-backend/
-  app/            Flask API (auth, projects, queues, jobs, workers)
-  worker/         worker.py (job execution) + scheduler.py (cron expansion)
-  tests/          pytest suite (API, retry math, concurrency proof)
-  seed.py         creates demo user/org/project/queues
-  run.py          Flask entrypoint
-frontend/
-  index.html, css/, js/     the dashboard (no build step -- just static files)
-docs/
-  ARCHITECTURE.md, ER_DIAGRAM.md, API_DOCS.md, DESIGN_DECISIONS.md
-docker-compose.yml   Postgres + Redis for local dev
-```
+- **Five ways to schedule work**: fire-and-forget, delayed-by-N-seconds, run-at-a-specific-time, cron-style recurring, or bulk batch submission
+- **Never double-runs a job**, even with several worker processes pulling from the same queue at once — enforced at the database level, not with application-side locks
+- **Retries intelligently**: fixed delay, linear backoff, or exponential backoff — configurable per queue
+- **Quarantines permanent failures** into a dead letter queue instead of retrying forever, with a one-click path to retry once the underlying issue is fixed
+- **Shows you everything live** — job status, worker health, throughput — pushed to the browser over WebSocket the instant something changes, not on a refresh timer
+- **Locks down who can do what** — team members can submit and manage jobs, but only admins can reconfigure queues or rotate API credentials
+- **Protects itself from abuse** — rate limits on auth and job submission endpoints
 
-## 1. Start Postgres + Redis
+## Under the hood
 
-```bash
-docker compose up -d
-```
+| Layer | Choice | Why |
+|---|---|---|
+| API | Flask | Simple, explicit, easy to reason about |
+| Database | PostgreSQL | `SELECT ... FOR UPDATE SKIP LOCKED` gives correct concurrent job claiming for free |
+| Cache/pub-sub | Redis | Wakes workers faster than polling, relays live events to the dashboard |
+| Real-time | Flask-SocketIO | Pushes state changes to connected browsers |
+| Frontend | Plain HTML/CSS/JS | No build step — open a folder, serve it, done |
 
-(No Docker? Install Postgres 16 and Redis locally and update `backend/.env`
-to match your connection details.)
+Four processes run independently and talk only through Postgres and Redis: the API, a pool of workers, a single scheduler (for cron expansion), and the dashboard. Kill any one of them and the others keep working — that's the point.
 
-## 2. Backend setup
+## Try it yourself
 
 ```bash
-cd backend
-python -m venv venv && source venv/bin/activate    # Windows: venv\Scripts\activate
-pip install -r requirements.txt
-cp .env.example .env
-python seed.py          # creates tables + a demo login
-python run.py           # starts the API on http://localhost:5000
+docker compose up -d              # Postgres + Redis
+cd backend && pip install -r requirements.txt
+cp .env.example .env && python seed.py && python run.py
 ```
 
-Demo login printed by `seed.py`: `demo@scheduler.dev` / `password123`
+Then, in separate terminals: `python worker/worker.py`, `python worker/scheduler.py`, and `python -m http.server 8080` inside `frontend/`.
 
-## 3. Start a worker (separate terminal)
+Full setup walkthrough, architecture notes, and API reference live in `docs/`.
 
-```bash
-cd backend
-source venv/bin/activate
-python worker/worker.py
-```
+## What's tested
 
-Run this command multiple times in separate terminals to see horizontal
-scaling — jobs are still claimed exactly once no matter how many workers
-are polling.
+31 automated tests, including one that specifically hammers the claiming logic with 40 concurrent attempts against 20 jobs to prove no job is ever claimed twice — the single most important correctness guarantee this whole system depends on.
 
-## 4. Start the scheduler (separate terminal, only one instance)
+## Honest scope
 
-```bash
-cd backend
-source venv/bin/activate
-python worker/scheduler.py
-```
-
-This materializes recurring (cron) job definitions into real jobs. Skip
-it if you're not using recurring jobs.
-
-## 5. Open the dashboard
-
-```bash
-cd frontend
-python -m http.server 8080
-```
-
-Visit `http://localhost:8080` and log in with the demo account (or
-register a new one).
-
-The dashboard connects to the API over a WebSocket as well as REST --
-look for the small **live** indicator next to the pulse strip at the top.
-Job and worker updates from step 3/4's processes appear within
-milliseconds, no page refresh needed. The Socket.IO client library is
-vendored locally (`frontend/js/vendor/socket.io.min.js`), so this works
-even with no internet access.
-
-## Trying it out
-
-From the dashboard's **Job explorer**, click **+ New job** and try:
-
-- **Immediate**, payload `{"task": "noop"}` — completes instantly.
-- **Immediate**, payload `{"task": "flaky", "failure_rate": 0.7}` — watch
-  it retry with backoff in the job detail view.
-- **Immediate**, payload `{"task": "always_fail"}` with a low
-  `max_retries` — watch it land in the **Dead letter queue** tab, then
-  retry it from there.
-- **Delayed**, 30 seconds — watch it sit as `scheduled` until the timer
-  elapses.
-- **Recurring**, cron `*/2 * * * *` — the scheduler process materializes a
-  new job every 2 minutes.
-- **Batch** — payload becomes a JSON array; creates several sibling jobs
-  under one `batch_id`.
-
-## Running tests
-
-```bash
-cd backend
-source venv/bin/activate
-createdb job_scheduler_test   # or: docker exec -it <pg container> createdb -U scheduler_user job_scheduler_test
-pytest tests/ -v
-```
-
-The concurrency test (`tests/test_concurrency.py`) is the one worth
-reading first — it proves 40 concurrent claimers racing for 20 jobs never
-double-claim any of them.
-
-## Further reading
-
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — component diagram, why
-  Postgres is the source of truth, how atomic claiming works
-- [`docs/ER_DIAGRAM.md`](docs/ER_DIAGRAM.md) — full schema with a Mermaid
-  diagram
-- [`docs/API_DOCS.md`](docs/API_DOCS.md) — every endpoint, with example
-  payloads for each job type
-- [`docs/DESIGN_DECISIONS.md`](docs/DESIGN_DECISIONS.md) — trade-offs and
-  what was deliberately left out of scope
+Built to demonstrate the core mechanics well rather than cover every possible feature. Not implemented: cross-job dependencies, queue sharding, AI-assisted failure diagnosis. Design trade-offs for everything that *is* built are written up in `docs/DESIGN_DECISIONS.md`.
