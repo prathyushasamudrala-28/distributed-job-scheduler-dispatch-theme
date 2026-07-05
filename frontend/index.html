@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Scheduler — Control Room</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;700;800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+<script src="js/vendor/socket.io.min.js"></script>
+</head>
+<body>
+
+<!-- ============ AUTH VIEW ============ -->
+<div id="view-auth" class="auth-screen">
+  <div class="auth-card">
+    <div class="auth-brand">
+      <span class="pulse-dot"></span>
+      <span class="brand-word">SCHEDULER</span>
+    </div>
+    <p class="auth-tagline">Every job, tracked from queued to done.</p>
+
+    <div class="tab-row">
+      <button class="tab-btn active" data-tab="login">Log in</button>
+      <button class="tab-btn" data-tab="register">Create account</button>
+    </div>
+
+    <form id="form-login" class="auth-form">
+      <label>Email<input type="email" id="login-email" required autocomplete="email"></label>
+      <label>Password<input type="password" id="login-password" required autocomplete="current-password"></label>
+      <button type="submit" class="btn-primary">Log in</button>
+      <p class="auth-hint">Demo: demo@scheduler.dev / password123</p>
+    </form>
+
+    <form id="form-register" class="auth-form hidden">
+      <label>Name<input type="text" id="reg-name" required></label>
+      <label>Email<input type="email" id="reg-email" required></label>
+      <label>Password<input type="password" id="reg-password" required minlength="6"></label>
+      <label>Organization name<input type="text" id="reg-org" required></label>
+      <button type="submit" class="btn-primary">Create account</button>
+    </form>
+
+    <p id="auth-error" class="auth-error hidden"></p>
+  </div>
+</div>
+
+<!-- ============ APP SHELL ============ -->
+<div id="view-app" class="app-shell hidden">
+
+  <aside class="sidebar">
+    <div class="sidebar-brand">
+      <span class="pulse-dot"></span> SCHEDULER
+    </div>
+
+    <select id="project-select" class="project-select"></select>
+
+    <nav class="nav">
+      <button class="nav-item active" data-view="overview">Overview</button>
+      <button class="nav-item" data-view="queues">Queues</button>
+      <button class="nav-item" data-view="jobs">Job explorer</button>
+      <button class="nav-item" data-view="workers">Workers</button>
+      <button class="nav-item" data-view="dlq">Dead letter queue</button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <span id="user-email" class="user-email"></span>
+      <button id="btn-logout" class="btn-ghost">Log out</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- Pulse strip: signature element, echoes the worker_heartbeats table -->
+    <div class="pulse-strip-wrap">
+      <div class="pulse-strip" id="pulse-strip"></div>
+      <div class="pulse-legend">
+        <span><i class="dot dot-completed"></i>completed</span>
+        <span><i class="dot dot-failed"></i>failed</span>
+        <span><i class="dot dot-dead"></i>dead-lettered</span>
+        <span id="realtime-status" class="realtime-status">
+          <i class="dot dot-cancelled" id="realtime-dot"></i><span id="realtime-label">connecting…</span>
+        </span>
+        <span id="pulse-rate">— jobs/min</span>
+      </div>
+    </div>
+
+    <!-- ---------------- OVERVIEW ---------------- -->
+    <section id="view-overview" class="view">
+      <div class="view-head">
+        <h1>Overview</h1>
+        <p class="subtle">Live status across every queue in this project.</p>
+      </div>
+      <div class="stat-grid" id="overview-stats"></div>
+      <h2 class="section-label">Queues</h2>
+      <div class="card-grid" id="overview-queues"></div>
+    </section>
+
+    <!-- ---------------- QUEUES ---------------- -->
+    <section id="view-queues" class="view hidden">
+      <div class="view-head">
+        <h1>Queues</h1>
+        <button class="btn-primary" id="btn-new-queue">+ New queue</button>
+      </div>
+      <table class="data-table">
+        <thead><tr>
+          <th>Name</th><th>Priority</th><th>Concurrency</th><th>State</th><th>Queued</th><th>Running</th><th>Dead-letter</th><th></th>
+        </tr></thead>
+        <tbody id="queues-tbody"></tbody>
+      </table>
+    </section>
+
+    <!-- ---------------- JOB EXPLORER ---------------- -->
+    <section id="view-jobs" class="view hidden">
+      <div class="view-head">
+        <h1>Job explorer</h1>
+        <button class="btn-primary" id="btn-new-job">+ New job</button>
+      </div>
+      <div class="filter-row">
+        <select id="filter-queue"></select>
+        <select id="filter-status">
+          <option value="">Any status</option>
+          <option value="queued">Queued</option>
+          <option value="scheduled">Scheduled</option>
+          <option value="claimed">Claimed</option>
+          <option value="running">Running</option>
+          <option value="completed">Completed</option>
+          <option value="failed">Failed</option>
+          <option value="dead_letter">Dead letter</option>
+          <option value="cancelled">Cancelled</option>
+        </select>
+        <select id="filter-type">
+          <option value="">Any type</option>
+          <option value="immediate">Immediate</option>
+          <option value="delayed">Delayed</option>
+          <option value="scheduled">Scheduled</option>
+          <option value="recurring">Recurring</option>
+          <option value="batch">Batch</option>
+        </select>
+        <button class="btn-ghost" id="btn-refresh-jobs">Refresh</button>
+      </div>
+      <table class="data-table">
+        <thead><tr>
+          <th>ID</th><th>Type</th><th>Status</th><th>Priority</th><th>Attempts</th><th>Created</th><th></th>
+        </tr></thead>
+        <tbody id="jobs-tbody"></tbody>
+      </table>
+      <div class="pager" id="jobs-pager"></div>
+    </section>
+
+    <!-- ---------------- WORKERS ---------------- -->
+    <section id="view-workers" class="view hidden">
+      <div class="view-head">
+        <h1>Workers</h1>
+        <p class="subtle">A worker is considered dead after 30s without a heartbeat.</p>
+      </div>
+      <div class="stat-grid" id="worker-stats"></div>
+      <table class="data-table">
+        <thead><tr><th>Hostname</th><th>PID</th><th>Status</th><th>Concurrency</th><th>Active jobs</th><th>Last heartbeat</th></tr></thead>
+        <tbody id="workers-tbody"></tbody>
+      </table>
+    </section>
+
+    <!-- ---------------- DEAD LETTER QUEUE ---------------- -->
+    <section id="view-dlq" class="view hidden">
+      <div class="view-head">
+        <h1>Dead letter queue</h1>
+        <p class="subtle">Jobs that exhausted every retry. Retry manually once the root cause is fixed.</p>
+      </div>
+      <select id="dlq-queue-select" class="filter-row"></select>
+      <table class="data-table">
+        <thead><tr><th>Job ID</th><th>Error</th><th>Attempts</th><th>Failed at</th><th></th></tr></thead>
+        <tbody id="dlq-tbody"></tbody>
+      </table>
+    </section>
+  </main>
+</div>
+
+<!-- ============ MODALS ============ -->
+<div id="modal-backdrop" class="modal-backdrop hidden">
+  <div class="modal" id="modal-content"></div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="js/api.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

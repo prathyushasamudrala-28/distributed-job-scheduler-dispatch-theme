@@ -1,0 +1,15 @@
+Flask==3.0.3
+Flask-SQLAlchemy==3.1.1
+Flask-Cors==4.0.1
+Flask-Limiter==3.8.0
+Flask-SocketIO==5.6.1
+python-socketio==5.16.3
+simple-websocket==1.1.0
+psycopg2-binary==2.9.9
+PyJWT==2.9.0
+bcrypt==4.2.0
+redis==5.0.8
+croniter==3.0.3
+python-dotenv==1.0.1
+pytest==8.3.3
+Faker==28.4.1
